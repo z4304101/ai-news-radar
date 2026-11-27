@@ -51,7 +51,18 @@ jobs:
               with urllib.request.urlopen(req, timeout=100) as response:
                   result = json.load(response)
           except urllib.error.HTTPError as exc:
-              sys.exit(f"EXAONE HTTP error: {exc.code}")
+              print(f"EXAONE HTTP error: {exc.code}")
+              # Log only numeric rate-limit headers, not API keys or raw responses.
+              for header in (
+                  "x-second-rate-limit", "x-second-rate-limit-remaining",
+                  "x-minute-rate-limit", "x-minute-rate-limit-remaining",
+                  "x-day-rate-limit", "x-day-rate-limit-remaining",
+                  "retry-after", "retry-after-ms",
+              ):
+                  value = (exc.headers.get(header) or "").strip()
+                  if value.isascii() and value.isdecimal():
+                      print(f"{header}: {value}")
+              sys.exit(1)
           except (urllib.error.URLError, TimeoutError, ValueError) as exc:
               sys.exit(f"EXAONE connection/response error: {type(exc).__name__}")
 
