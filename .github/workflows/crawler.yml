@@ -85,13 +85,13 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
           GENERIC_WEBHOOK_TEMPLATE: ${{ secrets.GENERIC_WEBHOOK_TEMPLATE }}
-          # Provider selection by configured secret: Zhipu, EXAONE, then generic AI_*.
+          # Provider selection by configured secret: TokenRouter, Zhipu, EXAONE, then generic AI_*.
           # This is configuration priority, not runtime failover on API errors.
           # Never commit API keys to this public repository.
           AI_ANALYSIS_ENABLED: ${{ secrets.AI_ANALYSIS_ENABLED }}
-          AI_API_KEY: ${{ secrets.ZHIPU_API_KEY || secrets.EXAONE_API_KEY || secrets.AI_API_KEY }}
-          AI_MODEL: ${{ secrets.ZHIPU_API_KEY && 'openai/glm-4.7-flash' || secrets.EXAONE_API_KEY && 'openai/k-exaone_v2.5' || secrets.AI_MODEL }}
-          AI_API_BASE: ${{ secrets.ZHIPU_API_KEY && 'https://open.bigmodel.cn/api/paas/v4' || secrets.EXAONE_API_KEY && 'https://api.exaone.ai/v1' || secrets.AI_API_BASE }}
+          AI_API_KEY: ${{ secrets.TOKENROUTER_API_KEY || secrets.ZHIPU_API_KEY || secrets.EXAONE_API_KEY || secrets.AI_API_KEY }}
+          AI_MODEL: ${{ secrets.TOKENROUTER_API_KEY && 'openai/deepseek/deepseek-v4.1-flash-1017-free' || secrets.ZHIPU_API_KEY && 'openai/glm-4.7-flash' || secrets.EXAONE_API_KEY && 'openai/k-exaone_v2.5' || secrets.AI_MODEL }}
+          AI_API_BASE: ${{ secrets.TOKENROUTER_API_KEY && 'https://api.tokenrouter.com/v1' || secrets.ZHIPU_API_KEY && 'https://open.bigmodel.cn/api/paas/v4' || secrets.EXAONE_API_KEY && 'https://api.exaone.ai/v1' || secrets.AI_API_BASE }}
           S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}
           S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
           S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
