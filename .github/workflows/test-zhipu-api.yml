@@ -1,0 +1,75 @@
+name: Test Zhipu API
+
+# Manual low-cost test. No crawling, Bark push, or secret logging.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Verify GLM-4.7-Flash JSON response
+        env:
+          ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          key = os.environ.get("ZHIPU_API_KEY", "").strip()
+          if not key:
+              sys.exit("ERROR: Configure ZHIPU_API_KEY in repository Actions secrets.")
+          payload = {
+              "model": "glm-4.7-flash",
+              "messages": [
+                  {"role": "system", "content": "Return only a valid JSON object."},
+                  {"role": "user", "content": 'Reply with {"status":"ok"}.'}
+              ],
+              "max_tokens": 128,
+              "thinking": {"type": "disabled"},
+              "stream": False,
+          }
+          req = urllib.request.Request(
+              "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Authorization": "Bearer " + key,
+                       "Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=100) as response:
+                  result = json.load(response)
+          except urllib.error.HTTPError as exc:
+              print(f"Zhipu HTTP error: {exc.code}")
+              # Log only numeric rate-limit headers, not API keys or raw responses.
+              for header in (
+                  "x-second-rate-limit", "x-second-rate-limit-remaining",
+                  "x-minute-rate-limit", "x-minute-rate-limit-remaining",
+                  "x-day-rate-limit", "x-day-rate-limit-remaining",
+                  "retry-after", "retry-after-ms",
+              ):
+                  value = (exc.headers.get(header) or "").strip()
+                  if value.isascii() and value.isdecimal():
+                      print(f"{header}: {value}")
+              sys.exit(1)
+          except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+              sys.exit(f"Zhipu connection/response error: {type(exc).__name__}")
+
+          try:
+              answer = result["choices"][0]["message"]["content"].strip()
+              if answer.startswith("```") and answer.endswith("```"):
+                  answer = answer.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+              parsed = json.loads(answer)
+              if not isinstance(parsed, dict) or parsed.get("status") != "ok":
+                  raise ValueError("Unexpected JSON")
+          except (KeyError, IndexError, AttributeError, TypeError, ValueError):
+              sys.exit("ERROR: API returned no valid expected JSON; check analysis compatibility.")
+          print("PASS: GLM-4.7-Flash authentication, response and JSON generation verified.")
+          PY
