@@ -53,6 +53,15 @@ jobs:
                   result = json.load(response)
           except urllib.error.HTTPError as exc:
               print(f"Zhipu HTTP error: {exc.code}")
+              # Extract only numeric business error code; never print response text.
+              try:
+                  err = json.loads(exc.read(8192))
+                  obj = err.get("error", {})
+                  code = str(obj.get("code", "")) if isinstance(obj, dict) else ""
+                  if code.isascii() and code.isdecimal() and len(code) <= 8:
+                      print(f"Zhipu business error code: {code}")
+              except (ValueError, TypeError, AttributeError):
+                  pass
               # Log only numeric rate-limit headers, not API keys or raw responses.
               for header in (
                   "x-second-rate-limit", "x-second-rate-limit-remaining",
