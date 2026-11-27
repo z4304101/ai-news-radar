@@ -1,14 +1,19 @@
 name: Test Zhipu API
 
-# Manual low-cost test. No crawling, Bark push, or secret logging.
+# Manual or explicitly tagged workflow-edit test. No crawling, Bark push, or secret logging.
 on:
   workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/test-zhipu-api.yml'
 
 permissions:
   contents: read
 
 jobs:
   smoke-test:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[zhipu-smoke]')
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
