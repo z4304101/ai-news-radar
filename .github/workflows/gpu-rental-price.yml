@@ -31,13 +31,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Restore previously notified whole-machine prices
-        uses: actions/cache@v4
+      - name: Restore quote history and notification state
+        uses: actions/cache/restore@v4
         with:
-          path: output/gpu_whole_prices/last_notified.sha256
-          key: gpu-whole-prices-${{ github.ref_name }}-${{ github.run_id }}
+          path: output/gpu_whole_prices/state
+          key: gpu-whole-v2-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
-            gpu-whole-prices-${{ github.ref_name }}-
+            gpu-whole-v2-${{ github.ref_name }}-
+
+      - name: Run offline quote parser regression tests
+        run: python trendradar/gpu_whole_machine_monitor.py --self-test
 
       - name: Fetch verified eight-card whole-machine monthly rental quotes
         env:
@@ -46,6 +49,13 @@ jobs:
           GPU_WHOLE_NOTIFY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[gpu-whole-smoke]') }}
           BARK_URL: ${{ secrets.BARK_URL }}
         run: python trendradar/gpu_whole_machine_monitor.py
+
+      - name: Save quote history and notification state
+        if: always() && hashFiles('output/gpu_whole_prices/state/*.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: output/gpu_whole_prices/state
+          key: gpu-whole-v2-${{ github.ref_name }}-${{ github.run_id }}
 
       - name: Upload price table and source records
         if: always()

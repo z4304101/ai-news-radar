@@ -5,7 +5,7 @@ IMPORTANT:
 - No GPU-hour or single-card quotes are accepted.
 - Never multiply an hourly rate by 8x720 to fabricate a monthly machine quote.
 - Every reported number must be an explicitly published CNY/server/month value.
-- Source dates and lease conditions are retained; missing models are unavailable.
+- Source dates and lease conditions are retained when published; undated supplier quotes are observed page prices, not confirmed availability.
 """
 from __future__ import annotations
 
@@ -160,74 +160,183 @@ def parse_chinasuanli(html, now):
     return rows, {"visible_lines": len(lines), "monthly_blocks": len(monthly_indexes)}
 
 
-def summary(rows):
-    result = []
-    for name, vram in SPECS:
-        matches = [r for r in rows if (r["model"], r["vram_gb"]) == (name, vram)]
-        best = min(matches, key=lambda x: x["price_cny_server_month"]) if matches else None
-        result.append({"model": name, "vram_gb": vram, "quote": best,
-                       "valid_quote_count": len(matches)})
-    return result
+# Direct supplier pages: parse only explicit monthly prices for exactly eight GPUs.
+JY_URL = "https://www.jygpu.com/"
+YF_URL = "https://www.861.cn/suanli/"
+# The CJK text after /月 may be adjacent in HTML; do not require a word boundary.
+PRICE_RE = re.compile(r"[¥￥]\s*([\d,]+)\s*(?:元\s*)?(?:起\s*)?/\s*月")
 
 
-def report_table(items, now, source_errors):
+def offer(spec, price, provider, url, title, now, term, kind):
+    if spec not in SPECS or not 500 <= price < 2_000_000:
+        return None
+    return {
+        "model": spec[0], "vram_gb": spec[1], "gpu_count": 8,
+        "price_cny_server_month": price, "provider": provider,
+        "pricing_type": kind, "rental_term": term,
+        "collected_at": now.isoformat(), "expires_at": None,
+        "source_url": url, "original_title": title,
+    }
+
+
+def parse_jygpu(html, now):
+    parser = VisibleText()
+    parser.feed(html)
+    lines = parser.lines()
+    rows = []
+    title_re = re.compile(r"^(?:RTX\s*)?(?:4090D?|5090|H100|H200|A100|A800|H20|L20|910B2?|B300|PRO\s*6000D?)\s+\d{2,3}\s*G(?:B)?\s*[X×*]\s*8\s*裸金属服务器$", re.I)
+    for i, title in enumerate(lines):
+        if not title_re.fullmatch(title):
+            continue
+        spec = model_from_title(title)
+        if not spec:
+            continue
+        # A card ends at its next action or another card title, never another offer.
+        prices = []
+        for line in lines[i + 1:i + 19]:
+            if title_re.fullmatch(line) or "立即租用" in line or "联系算力顾问" in line:
+                break
+            if not re.fullmatch(r"\s*[¥￥]\s*[\d,]+\s*(?:元\s*)?/\s*月\s*", line):
+                continue
+            match = PRICE_RE.fullmatch(line)
+            if match:
+                prices.append(int(match.group(1).replace(",", "")))
+        if prices:
+            row = offer(spec, min(prices), "极智算", JY_URL, title, now,
+                        "官网展示月价/活动价；优惠、库存及合同需确认",
+                        "供应商官网展示价，未披露有效期")
+            if row:
+                rows.append(row)
+    return rows, {"visible_lines": len(lines), "matched_cards": len(rows)}
+
+
+class TableRows(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows = []
+        self.row = None
+        self.cell = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr":
+            self.row = []
+        elif tag in ("th", "td") and self.row is not None:
+            self.cell = []
+
+    def handle_data(self, data):
+        if self.cell is not None:
+            self.cell.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ("th", "td") and self.cell is not None and self.row is not None:
+            self.row.append(re.sub(r"\s+", " ", " ".join(self.cell)).strip())
+            self.cell = None
+        elif tag == "tr" and self.row is not None:
+            self.rows.append(self.row)
+            self.row = None
+
+
+def parse_yifang(html, now):
+    parser = TableRows()
+    parser.feed(html)
+    rows = []
+    correct_table = False
+    for cells in parser.rows:
+        if len(cells) != 6:
+            correct_table = False
+            continue
+        if cells[0] == "系列":
+            correct_table = (
+                cells[1] == "卡数" and cells[2] == "显存" and
+                cells[-1] in ("参考价/月", "参考价 / 月")
+            )
+            continue
+        if not correct_table or not re.fullmatch(r"8\s*卡", cells[1]):
+            continue
+        spec = model_from_title(cells[0] + " " + cells[2])
+        match = PRICE_RE.fullmatch(cells[-1])
+        if not spec or not match:
+            continue
+        price = int(match.group(1).replace(",", ""))
+        term = "整机参考月价；租期、库存、配置与正式报价需确认"
+        if spec[0] == "5090":
+            term = "长租参考价；闭口合同及押金条件以官网为准"
+        row = offer(spec, price, "易方科贸", YF_URL, cells[0] + " " + cells[2],
+                    now, term, "供应商官网参考价，未披露有效期")
+        if row:
+            rows.append(row)
+    return rows, {"table_rows": len(parser.rows), "matched_rows": len(rows)}
+
+
+def quote_key(q):
+    return (q["model"], q["vram_gb"], q["provider"], q["source_url"], q["rental_term"])
+
+
+def dedupe(rows):
+    result = {}
+    for q in rows:
+        key = quote_key(q)
+        if key not in result or q["price_cny_server_month"] < result[key]["price_cny_server_month"]:
+            result[key] = q
+    return sorted(result.values(), key=lambda q: (q["model"], q["vram_gb"], q["provider"], q["price_cny_server_month"]))
+
+
+def load_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def date_label(q):
+    return (q["expires_at"][:10] if q.get("expires_at") else "未公布有效期")
+
+
+def report_table(rows, now, statuses, previous):
+    old = {quote_key(q): q for q in previous.get("quotes", [])}
     lines = [
         "# GPU 8 卡整机月租报价",
         "",
-        "采集时间：" + now.strftime("%Y-%m-%d %H:%M 北京时间"),
-        "统计口径：**人民币/台/月**，仅包含明确标注 8 卡整机、月租金额、有效期的公开挂牌报价。",
-        "不包含云平台单卡/小时价；没有数据时不作乘法估值，也不把报价当作已成交价。",
+        "本次页面采集：" + now.strftime("%Y-%m-%d %H:%M 北京时间"),
+        "口径：人民币/台/月；仅公开明确的 8 卡整机月价。非成交价，不保证库存。",
+        "官网未公布报价有效期时，只记录本次观测日期，不伪造有效期。",
+        "不同合同、配置、区域的报价不可直接等同；不将单卡/小时价折算。",
         "",
-        "| 8 卡整机配置 | 整机月租公开报价 | 发布方 | 采集/有效期 | 核对来源 |",
-        "|---|---:|---|---|---|",
+        "| 8 卡整机 | 月价 | 来源/类型 | 有效期 | 条件 | 同源上次价差 |",
+        "|---|---:|---|---|---|---:|",
     ]
-    for item in items:
-        q = item["quote"]
-        gpu = f'{item["model"]} {item["vram_gb"]}GB × 8'
-        if q:
-            lines.append(
-                f'| {gpu} | ¥{q["price_cny_server_month"]:,}/台/月 '
-                f'| {q["provider"]} | {q["collected_at"][:10]} / {q["expires_at"][:10]} '
-                f'| [查看]({q["source_url"]}) |'
-            )
-        else:
-            lines.append(f"| {gpu} | 暂无可核实整机月租 | - | - | - |")
-    lines += [
-        "", "缺失报价表示当前可访问数据源中无符合口径且未过期的样本。",
-        "税费、押金、地域、配置和交付均以供应商合同为准。",
-    ]
-    if source_errors:
-        lines += ["", "数据源检查异常：" + ", ".join(source_errors)]
+    for name, vram in SPECS:
+        matches = [q for q in rows if (q["model"], q["vram_gb"]) == (name, vram)]
+        if not matches:
+            lines.append(f"| {name} {vram}GB×8 | 暂无本次有效观测 | - | - | - | - |")
+        for q in matches:
+            prior = old.get(quote_key(q))
+            change = "-"
+            if prior:
+                before = prior["price_cny_server_month"]
+                delta = q["price_cny_server_month"] - before
+                change = f"{delta:+,} ({delta / before:+.1%})"
+            lines.append(f'| {name} {vram}GB×8 | ¥{q["price_cny_server_month"]:,} '
+                         f'| [{q["provider"]}]({q["source_url"]})·{q["pricing_type"]} '
+                         f'| {date_label(q)} | {q["rental_term"]} | {change} |')
+    lines += ["", "数据源状态："]
+    lines += [f"- {s['name']}：{s['status']}（{s['count']} 条）" for s in statuses]
+    if not rows and previous.get("quotes"):
+        lines += ["", "上次成功采集：" + previous.get("generated_at", "未知"),
+                  "历史观测仅供参考，不能视为当前价格："]
+        lines += [f'- {q["model"]} {q["vram_gb"]}GB×8：¥{q["price_cny_server_month"]:,}/月（{q["provider"]}）'
+                  for q in previous["quotes"]]
     return "\n".join(lines) + "\n"
 
 
-def push_bark(config, items, now):
+def push_bark(config, title, message):
     accounts = [x.strip() for x in config.split(";") if x.strip()][:3]
     if not accounts:
-        raise RuntimeError("BARK_URL is missing; no notifications sent")
-    found = [item for item in items if item["quote"]]
-    if not found:
-        print("No verified whole-machine prices: skip Bark notification.")
-        return
-    lines = [
-        f'GPU 8卡整机月租｜{now.strftime("%m-%d %H:%M")} 北京时间',
-        "人民币/台/月，公开挂牌报价，非已成交价格。",
-        "",
-    ]
-    for item in found:
-        q = item["quote"]
-        lines.append(
-            f'{item["model"]} {item["vram_gb"]}GB×8：'
-            f'¥{q["price_cny_server_month"]:,}/月'
-            f'（{q["provider"]}；核验至{q["expires_at"][:10]}）'
-        )
-    missing = len(items) - len(found)
-    lines += ["", f"其余 {missing} 个型号：暂无符合口径的有效报价。",
-              "来源：中国算力网·整机包月记录（请核对原始报价）", SOURCES[0]]
-    payload = {"title": "TrendRadar GPU 8卡整机月租",
-               "markdown": "\n".join(lines),
-               "group": "TrendRadar GPU整机月租",
-               "sound": "default", "action": "none"}
+        raise RuntimeError("BARK_URL missing")
     successes = 0
     for index, uri in enumerate(accounts, 1):
         try:
@@ -235,83 +344,119 @@ def push_bark(config, items, now):
             parts = [part for part in parsed.path.split("/") if part]
             if parsed.scheme != "https" or not parsed.netloc or not parts:
                 raise ValueError("Bark account URL invalid")
-            body = dict(payload, device_key=parts[0])
-            req = Request(
-                f"{parsed.scheme}://{parsed.netloc}/push",
-                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                headers={"Content-Type": "application/json; charset=utf-8"},
-                method="POST",
-            )
+            body = {"title": title, "body": message, "group": "TrendRadar GPU整机月租",
+                    "sound": "default", "action": "none", "device_key": parts[0]}
+            req = Request(f"{parsed.scheme}://{parsed.netloc}/push",
+                          data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                          headers={"Content-Type": "application/json; charset=utf-8"}, method="POST")
             with urlopen(req, timeout=30) as resp:
-                if resp.status != 200:
-                    raise RuntimeError("Bark HTTP status not 200")
                 ack = json.load(resp)
-                if not isinstance(ack, dict) or ack.get("code") != 200:
+                if resp.status != 200 or not isinstance(ack, dict) or ack.get("code") != 200:
                     raise RuntimeError("Bark acknowledgement not 200")
             successes += 1
             print(f"Bark account {index}: accepted code=200")
         except Exception as exc:
             print(f"Bark account {index}: failed ({type(exc).__name__})", file=sys.stderr)
-    if not successes:
-        raise RuntimeError("All Bark accounts failed")
     print(f"Bark delivery accepted by {successes}/{len(accounts)} accounts.")
+    if successes != len(accounts):
+        raise RuntimeError("One or more Bark accounts failed; notification will be retried")
 
 
 def main():
     now = datetime.now(BEIJING)
-    rows = []
-    errors = []
-    for url in SOURCES:
-        try:
-            html = fetch_html(url)
-            parsed, stats = parse_chinasuanli(html, now)
-            rows.extend(parsed)
-            print(f"Source checked, {len(parsed)} exact 8-card monthly records, parsing stats: {stats}")
-        except Exception as exc:
-            errors.append(type(exc).__name__)
-            print(f"Failed to read whole-machine quote source ({type(exc).__name__}).", file=sys.stderr)
-    items = summary(rows)
-    print("Verified model coverage:", sum(bool(x["quote"]) for x in items), "/", len(items))
-    for item in items:
-        q = item["quote"]
-        print(f'  {item["model"]} {item["vram_gb"]}GB: ' +
-              (f'CNY {q["price_cny_server_month"]}/server/month' if q else "no verified quote"))
-
-    if not rows:
-        print("No validated 8-card monthly prices; no push.", file=sys.stderr)
-        return 2
-
     output = Path(os.environ.get("GPU_WHOLE_OUTPUT", "output/gpu_whole_prices"))
-    output.mkdir(parents=True, exist_ok=True)
-    data = {"generated_at": now.isoformat(), "unit": "CNY/server/month",
-            "gpu_count": 8, "price_kind": "public_asking_quote_not_trade",
-            "quotes": rows, "coverage": len([x for x in items if x["quote"]]),
-            "missing_models": [f'{i["model"]} {i["vram_gb"]}GB' for i in items if not i["quote"]],
-            "source_errors": errors}
-    (output / "latest.md").write_text(report_table(items, now, errors), encoding="utf-8")
-    prior_hash = (output / "last_notified.sha256").read_text().strip() if (
-        output / "last_notified.sha256").exists() else ""
-    fingerprint = hashlib.sha256(json.dumps(
-        sorted((x["model"], x["vram_gb"], x["price_cny_server_month"],
-                x["provider"], x["expires_at"]) for x in rows),
-        ensure_ascii=False, separators=(",", ":"),
-    ).encode("utf-8")).hexdigest()
-    (output / "latest.json").write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                                         encoding="utf-8")
-    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if step_summary:
-        with open(step_summary, "a", encoding="utf-8") as f:
-            f.write(report_table(items, now, errors))
+    state_dir = output / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_path = state_dir / "notification.json"
+    good_path = state_dir / "last_good.json"
+    state = load_json(state_path, {})
+    previous = load_json(good_path, {})
+    rows, statuses = [], []
+    for name, url, parse in (
+        ("中国算力网", SOURCES[0], parse_chinasuanli),
+        ("极智算", JY_URL, parse_jygpu),
+        ("易方科贸", YF_URL, parse_yifang),
+    ):
+        try:
+            found, stats = parse(fetch_html(url), now)
+            rows.extend(found)
+            statuses.append({"name": name, "url": url, "status": "有报价" if found else "无符合口径报价", "count": len(found)})
+            print(f"{name}: {len(found)} exact 8-card monthly records; {stats}")
+        except Exception as exc:
+            statuses.append({"name": name, "url": url, "status": "采集异常:" + type(exc).__name__, "count": 0})
+            print(f"{name}: fetch/parse failed ({type(exc).__name__})", file=sys.stderr)
+    rows = dedupe(rows)
+    coverage = len({(q["model"], q["vram_gb"]) for q in rows})
+    print(f"Verified model coverage: {coverage}/{len(SPECS)}; {len(rows)} offers")
+    data = {"generated_at": now.isoformat(), "unit": "CNY/server/month", "gpu_count": 8,
+            "quotes": rows, "coverage": coverage, "sources": statuses,
+            "missing_models": [f"{n} {v}GB" for n, v in SPECS if not any((q["model"], q["vram_gb"]) == (n, v) for q in rows)]}
+    report = report_table(rows, now, statuses, previous)
+    (output / "latest.md").write_text(report, encoding="utf-8")
+    write_json(output / "latest.json", data)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+            stream.write(report)
+    signature = sorted((quote_key(q), q["price_cny_server_month"], q.get("expires_at") or "") for q in rows)
+    fingerprint = hashlib.sha256(json.dumps([signature, [(s["name"], s["status"]) for s in statuses]],
+                                           ensure_ascii=False).encode("utf-8")).hexdigest()
+    day = now.date().isoformat()
     notify = os.getenv("GPU_WHOLE_NOTIFY", "false").lower() == "true"
-    if notify and prior_hash != fingerprint:
-        push_bark(os.environ.get("BARK_URL", ""), items, now)
-        (output / "last_notified.sha256").write_text(fingerprint + "\n")
+    # One daily status even without changes; also notify on quote/source changes.
+    if notify and (state.get("fingerprint") != fingerprint or state.get("day") != day):
+        title = "TrendRadar GPU 8卡整机月租" if rows else "TrendRadar GPU报价监控异常"
+        lines = [now.strftime("%m-%d %H:%M 北京时间"),
+                 "人民币/台/月，公开参考/挂牌价，非成交价；租期及库存需确认。",
+                 f"本次覆盖 {coverage}/{len(SPECS)} 种配置。"]
+        old = {quote_key(q): q for q in previous.get("quotes", [])}
+        for name, vram in SPECS:
+            for q in [r for r in rows if (r["model"], r["vram_gb"]) == (name, vram)]:
+                prior = old.get(quote_key(q))
+                change = ""
+                if prior and prior["price_cny_server_month"] != q["price_cny_server_month"]:
+                    before = prior["price_cny_server_month"]
+                    delta = q["price_cny_server_month"] - before
+                    change = f" 同源{delta:+,}({delta / before:+.1%})"
+                lines.append(f'{name} {vram}GB×8 ¥{q["price_cny_server_month"]:,}/月 · {q["provider"]}{change}'
+                             + ("（长租条件）" if "长租" in q["rental_term"] else ""))
+        if not rows:
+            lines.append("所有来源无可核实的本次整机月租；不会使用旧价冒充新价。")
+            if previous.get("generated_at"):
+                lines.append("上次有报价：" + previous["generated_at"][:16].replace("T", " ") + "；历史留存在运行附件。")
+        lines.append("来源状态：" + "；".join(f'{s["name"]} {s["count"]}条 {s["status"]}' for s in statuses))
+        lines.extend([SOURCES[0], JY_URL, YF_URL])
+        push_bark(os.environ.get("BARK_URL", ""), title, "\n".join(lines))
+        write_json(state_path, {"fingerprint": fingerprint, "day": day})
     elif notify:
-        print("Whole-machine quote set unchanged: no repeated Bark push.")
-    else:
-        print("Whole-machine Bark push disabled for smoke test.")
-    return 0
+        print("Quote and source status unchanged; daily summary already sent.")
+    if rows:
+        write_json(good_path, data)
+    return 0 if rows else 2
+
+
+def self_test():
+    now = datetime(2026, 12, 8, tzinfo=BEIJING)
+    jy = """<h3>4090 24G X 8 裸金属服务器</h3><div>¥11500/月</div><div>¥9200/月</div><div>立即租用</div>
+    <h3>5090 32G X 8 裸金属服务器</h3><div>¥2/小时</div><div>立即租用</div>
+    <h3>910B 64G X 8 裸金属服务器</h3><div>¥21200/月</div>"""
+    a, _ = parse_jygpu(jy, now)
+    assert len(a) == 1 and a[0]["price_cny_server_month"] == 9200 and a[0]["expires_at"] is None
+    yf = """<table><tr><th>系列</th><th>卡数</th><th>显存</th><th>定位</th><th>典型场景</th><th>参考价/月</th></tr>
+    <tr><td>H100</td><td>8 卡</td><td>80GB HBM3</td><td>训练</td><td>AI</td><td>¥38000/月</td></tr>
+    <tr><td>A100</td><td>4 卡</td><td>80GB</td><td>训练</td><td>AI</td><td>¥9000/月</td></tr>
+    <tr><td>5090</td><td>8 卡</td><td>32GB</td><td>训练</td><td>AI</td><td>¥2/小时</td></tr>
+    <tr><td>H20</td><td>8 卡</td><td>96GB</td><td>训练</td><td>AI</td><td>¥50000/台</td></tr></table>"""
+    b, _ = parse_yifang(yf, now)
+    assert len(b) == 1 and b[0]["model"] == "H100" and b[0]["price_cny_server_month"] == 38000
+    assert len(dedupe(a + a + b)) == 2
+    assert "暂无本次有效观测" in report_table([], now, [], {"quotes": a, "generated_at": now.isoformat()})
+    assert "历史观测仅供参考" in report_table([], now, [], {"quotes": a, "generated_at": now.isoformat()})
+    assert not parse_yifang("<table><tr><td>H100</td><td>8 卡</td><td>80GB</td><td>训练</td><td>AI</td><td>¥38000/月</td></tr></table>", now)[0]
+    print("GPU quote parser and historical-label self-tests PASS")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if "--self-test" in sys.argv:
+        self_test()
+    else:
+        sys.exit(main())
