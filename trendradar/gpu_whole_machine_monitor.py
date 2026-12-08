@@ -162,6 +162,7 @@ def parse_chinasuanli(html, now):
 
 # Direct supplier pages: parse only explicit monthly prices for exactly eight GPUs.
 JY_URL = "https://www.jygpu.com/"
+JY_MONTH_URL = "https://www.jygpu.com/markets/bms?type=month"
 YF_URL = "https://www.861.cn/suanli/"
 # The CJK text after /月 may be adjacent in HTML; do not require a word boundary.
 PRICE_RE = re.compile(r"[¥￥]\s*([\d,]+)\s*(?:元\s*)?(?:起\s*)?/\s*月")
@@ -208,6 +209,63 @@ def parse_jygpu(html, now):
             if row:
                 rows.append(row)
     return rows, {"visible_lines": len(lines), "matched_cards": len(rows)}
+
+
+class MonthlyCards(HTMLParser):
+    """Collect named H3 offers separately; never borrow a neighbouring card's price."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.cards = []
+        self.heading = None
+        self.current = None
+        self.ignored = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript"):
+            self.ignored += 1
+        elif not self.ignored and tag in ("h1", "h2", "h3"):
+            self.current = None
+            self.heading = [] if tag == "h3" else None
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript"):
+            self.ignored = max(0, self.ignored - 1)
+        elif not self.ignored and tag == "h3" and self.heading is not None:
+            self.current = []
+            self.cards.append((" ".join(self.heading), self.current))
+            self.heading = None
+
+    def handle_data(self, data):
+        if self.ignored or not data.strip():
+            return
+        if self.heading is not None:
+            self.heading.append(data.strip())
+        elif self.current is not None:
+            self.current.append(data.strip())
+
+
+def parse_jygpu_h20_monthly(html, now):
+    parser = MonthlyCards()
+    parser.feed(html)
+    rows = []
+    for title, parts in parser.cards:
+        title = re.sub(r"\s+", " ", title).strip()
+        model = re.fullmatch(r"(?:NVIDIA\s+)?H20\s+(96|141)\s*G(?:B)?\s*[×x*]\s*8\s*裸金属服务器", title, re.I)
+        if not model:
+            continue
+        # The public card ends at its own quote button, before subsequent detail panels.
+        body = re.split(r"获取报价|立即支付|提交报价需求", " ".join(parts), maxsplit=1)[0]
+        match = re.search(r"预估单价\s*[¥￥]\s*([\d,]+)\s*元\s*/\s*台\s*/\s*月\s*适用\s*[:：]\s*([^·]{1,30})\s*·\s*8\s*卡整机\s*·\s*整机月付", body)
+        if not match or not re.search(r"8\s*卡\s*/\s*机", body):
+            continue
+        region = match.group(2).strip()
+        row = offer(("H20", int(model.group(1))), int(match.group(1).replace(",", "")),
+                    "极智算", JY_MONTH_URL, title, now,
+                    region + "；8卡整机月付；库存、税费及合同需确认",
+                    "供应商官网预估整机月价，未披露有效期")
+        if row:
+            rows.append(row)
+    return rows, {"heading_cards": len(parser.cards), "matched_h20_cards": len(rows)}
 
 
 class TableRows(HTMLParser):
@@ -375,6 +433,7 @@ def main():
     for name, url, parse in (
         ("中国算力网", SOURCES[0], parse_chinasuanli),
         ("极智算", JY_URL, parse_jygpu),
+        ("极智算H20整机月付", JY_MONTH_URL, parse_jygpu_h20_monthly),
         ("易方科贸", YF_URL, parse_yifang),
     ):
         try:
@@ -410,7 +469,10 @@ def main():
                  f"本次覆盖 {coverage}/{len(SPECS)} 种配置。"]
         old = {quote_key(q): q for q in previous.get("quotes", [])}
         for name, vram in SPECS:
-            for q in [r for r in rows if (r["model"], r["vram_gb"]) == (name, vram)]:
+            matches = [r for r in rows if (r["model"], r["vram_gb"]) == (name, vram)]
+            if name == "H20" and not matches:
+                lines.append(f"H20 {vram}GB×8：暂无本次可核实整机月租")
+            for q in matches:
                 prior = old.get(quote_key(q))
                 change = ""
                 if prior and prior["price_cny_server_month"] != q["price_cny_server_month"]:
@@ -418,13 +480,13 @@ def main():
                     delta = q["price_cny_server_month"] - before
                     change = f" 同源{delta:+,}({delta / before:+.1%})"
                 lines.append(f'{name} {vram}GB×8 ¥{q["price_cny_server_month"]:,}/月 · {q["provider"]}{change}'
-                             + ("（长租条件）" if "长租" in q["rental_term"] else ""))
+                             + ("（" + q["rental_term"].split("；")[0] + "，官网预估）" if q["source_url"] == JY_MONTH_URL else ("（长租条件）" if "长租" in q["rental_term"] else "")))
         if not rows:
             lines.append("所有来源无可核实的本次整机月租；不会使用旧价冒充新价。")
             if previous.get("generated_at"):
                 lines.append("上次有报价：" + previous["generated_at"][:16].replace("T", " ") + "；历史留存在运行附件。")
         lines.append("来源状态：" + "；".join(f'{s["name"]} {s["count"]}条 {s["status"]}' for s in statuses))
-        lines.extend([SOURCES[0], JY_URL, YF_URL])
+        lines.extend([SOURCES[0], JY_URL, JY_MONTH_URL, YF_URL])
         push_bark(os.environ.get("BARK_URL", ""), title, "\n".join(lines))
         write_json(state_path, {"fingerprint": fingerprint, "day": day})
     elif notify:
@@ -452,7 +514,20 @@ def self_test():
     assert "暂无本次有效观测" in report_table([], now, [], {"quotes": a, "generated_at": now.isoformat()})
     assert "历史观测仅供参考" in report_table([], now, [], {"quotes": a, "generated_at": now.isoformat()})
     assert not parse_yifang("<table><tr><td>H100</td><td>8 卡</td><td>80GB</td><td>训练</td><td>AI</td><td>¥38000/月</td></tr></table>", now)[0]
-    print("GPU quote parser and historical-label self-tests PASS")
+    h20 = """<h3>NVIDIA H20 96GB × 8 裸金属服务器</h3><div>8卡/机</div>
+    <div>预估单价</div><div>¥ <span>57000</span>元/台/月</div><div>适用：四川三区 · 8卡整机 · 整机月付</div><button>获取报价</button>
+    <div>预估单价 ¥99999元/台/月 适用：其他区 · 8卡整机 · 整机月付</div>
+    <h3>NVIDIA H20 141GB × 8 裸金属服务器</h3><div>8卡/机</div>
+    <div>预估单价 ¥72000元/台/月</div><div>适用：陕西一区 · 8卡整机 · 整机月付</div><button>获取报价</button>
+    <h3>NVIDIA H20 96GB × 4 裸金属服务器</h3><div>4卡/机</div>
+    <div>预估单价 ¥1000元/台/月 适用：测试区 · 4卡整机 · 整机月付</div>
+    <h3>NVIDIA H20 96GB × 8 裸金属服务器</h3><div>8卡/机</div>
+    <div>预估单价 ¥5元/卡/小时 适用：测试区 · 8卡整机 · 整机月付</div><button>获取报价</button>"""
+    hh, _ = parse_jygpu_h20_monthly(h20, now)
+    assert [(q["vram_gb"], q["price_cny_server_month"]) for q in hh] == [(96, 57000), (141, 72000)]
+    assert all(q["expires_at"] is None and q["gpu_count"] == 8 for q in hh)
+    assert not parse_jygpu_h20_monthly("<h3>NVIDIA H20 96GB × 8 裸金属服务器</h3><div>8卡/机</div><button>获取报价</button><div>预估单价 ¥1000元/台/月 适用：其他区 · 8卡整机 · 整机月付</div>", now)[0]
+    print("GPU quote parser, H20 96/141GB, and historical-label self-tests PASS")
 
 
 if __name__ == "__main__":
