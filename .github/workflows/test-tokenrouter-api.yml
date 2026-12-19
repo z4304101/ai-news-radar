@@ -32,7 +32,7 @@ jobs:
           if not key:
               sys.exit("ERROR: Configure TOKENROUTER_API_KEY in repository Actions secrets.")
           payload = {
-              "model": "deepseek/deepseek-v4.1-flash-1017-free",
+              "model": "deepseek/deepseek-v4.1-flash-1214-free",
               "messages": [
                   {"role": "system", "content": "Return only a valid JSON object."},
                   {"role": "user", "content": 'Reply with {"status":"ok"}.'}
