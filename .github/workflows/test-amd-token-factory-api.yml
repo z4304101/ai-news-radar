@@ -20,18 +20,69 @@ jobs:
   smoke-test:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[amd-smoke]')
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 8
+    env:
+      COMPARE: ${{ inputs.compare || contains(github.event.head_commit.message, '[amd-compare]') }}
     steps:
-      - name: Read the news prompt
+      - name: Checkout tested revision
         uses: actions/checkout@v6
         with:
           persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: config/ai_analysis_prompt.txt
 
-      - name: Verify AMD model access and JSON response
+      - uses: astral-sh/setup-uv@v7
+        if: env.COMPARE != 'true'
+
+      - name: Install the locked application dependencies
+        if: env.COMPARE != 'true'
+        run: uv sync --frozen --no-dev --python 3.12
+
+      - name: Exercise TrendRadar on synthetic headlines without the notifier
+        if: env.COMPARE != 'true'
         env:
-          COMPARE: ${{ inputs.compare || contains(github.event.head_commit.message, '[amd-compare]') }}
+          AI_API_KEY: ${{ secrets.AMD_TOKEN_FACTORY_API_KEY }}
+          AI_MODEL: openai/Gemma-4-31B-IT
+          AI_API_BASE: https://developer.amd.com.cn/radeon/api/v1
+        run: |
+          .venv/bin/python - <<'PY'
+          import contextlib
+          import datetime
+          import io
+          import json
+          import sys
+
+          # Application errors can include upstream content. Only emit test status.
+          try:
+              with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                  from trendradar.ai.analyzer import AIAnalyzer
+                  from trendradar.core.loader import load_config
+
+                  config = load_config()
+                  config["AI"]["NUM_RETRIES"] = 0
+                  analyzer = AIAnalyzer(config["AI"], config["AI_ANALYSIS"], datetime.datetime.now)
+                  result = analyzer.analyze(
+                      stats=[{"word": "机器人", "titles": [
+                          {"title": "实验室将机器人测试规模从10台扩大到20台，未公布量产计划。", "source_name": "模拟热榜"}
+                      ]}],
+                      rss_stats=[{"word": "机器人", "titles": [
+                          {"title": "本轮将记录室内避障成功率，结果未公布。", "source_name": "模拟公告"}
+                      ]}],
+                      report_mode="incremental", report_type="增量分析")
+                  if result.error or not result.success or result.skipped or result.analyzed_news != 2:
+                      sys.exit("ERROR: AMD news analysis failed or skipped.")
+                  parsed = json.loads(result.raw_response)
+                  fields = ("core_trends", "sentiment_controversy", "signals", "rss_insights", "outlook_strategy")
+                  if not all(isinstance(parsed.get(f), str) and parsed[f].strip() for f in fields):
+                      sys.exit("ERROR: Incomplete news JSON.")
+                  if not all(n in result.core_trends for n in ("10", "20")):
+                      sys.exit("ERROR: Missing headline facts.")
+          except Exception as error:
+              sys.exit(f"ERROR: TrendRadar test {type(error).__name__}")
+          print("PASS: TrendRadar AMD analysis of synthetic hotlist and RSS with validated news JSON.")
+          PY
+
+      - name: Compare AMD model access and JSON responses
+        if: env.COMPARE == 'true'
+        env:
           AMD_TOKEN_FACTORY_API_KEY: ${{ secrets.AMD_TOKEN_FACTORY_API_KEY }}
         run: |
           python - <<'PY'
