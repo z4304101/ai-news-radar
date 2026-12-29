@@ -1,0 +1,76 @@
+name: Test AMD Token Factory API
+
+# Only use the AMD secret and synthetic input. No checkout, news retrieval or notifications.
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/test-amd-token-factory-api.yml'
+
+permissions: {}
+
+jobs:
+  smoke-test:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[amd-smoke]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Verify AMD model access and JSON response
+        env:
+          AMD_TOKEN_FACTORY_API_KEY: ${{ secrets.AMD_TOKEN_FACTORY_API_KEY }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          key = os.environ.get("AMD_TOKEN_FACTORY_API_KEY", "").strip()
+          if not key:
+              sys.exit("ERROR: Missing AMD_TOKEN_FACTORY_API_KEY in Actions secrets.")
+          if not key.isascii() or any(c.isspace() for c in key):
+              sys.exit("ERROR: Store only the raw API key without a Bearer prefix.")
+
+          base = "https://developer.amd.com.cn/radeon/api/v1"
+          model = "DeepSeek-V4.1-Flash"
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          client = urllib.request.build_opener(NoRedirect)
+
+          def request(path, payload=None):
+              req = urllib.request.Request(base + path,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+              try:
+                  with client.open(req, timeout=90) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  sys.exit(f"ERROR: AMD {path} HTTP {error.code}")
+              except (OSError, ValueError) as error:
+                  sys.exit(f"ERROR: AMD {path} {type(error).__name__}")
+
+          try:
+              models = request("/models")["data"]
+              if not any(item.get("id") == model or model in (item.get("aliases") or []) for item in models):
+                  sys.exit("ERROR: AMD model unavailable for this key.")
+              print("AMD: DeepSeek-V4.1-Flash available.")
+              result = request("/chat/completions", {
+                  "model": model,
+                  "messages": [
+                      {"role": "system", "content": "Return only a single JSON object."},
+                      {"role": "user", "content": 'Reply with {"status":"ok"}.'}
+                  ],
+                  "temperature": 0.2, "max_tokens": 128, "stream": False
+              })
+              answer = json.loads(result["choices"][0]["message"]["content"])
+              if answer != {"status": "ok"}:
+                  raise ValueError
+          except (AttributeError, KeyError, IndexError, ValueError, TypeError):
+              sys.exit("ERROR: Unexpected AMD response format or JSON content.")
+          print("PASS: AMD authentication, model access and JSON generation verified.")
+          PY
