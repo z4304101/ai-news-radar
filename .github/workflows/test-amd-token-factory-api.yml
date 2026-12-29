@@ -3,6 +3,11 @@ name: Test AMD Token Factory API
 # Only use the AMD secret and synthetic input. No checkout, news retrieval or notifications.
 on:
   workflow_dispatch:
+    inputs:
+      compare:
+        description: Compare three news models with synthetic headlines
+        type: boolean
+        default: false
   push:
     branches: [master]
     paths:
@@ -14,15 +19,17 @@ jobs:
   smoke-test:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[amd-smoke]')
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 7
     steps:
       - name: Verify AMD model access and JSON response
         env:
+          COMPARE: ${{ inputs.compare || contains(github.event.head_commit.message, '[amd-compare]') }}
           AMD_TOKEN_FACTORY_API_KEY: ${{ secrets.AMD_TOKEN_FACTORY_API_KEY }}
         run: |
           python - <<'PY'
           import json
           import os
+          import re
           import sys
           import urllib.error
           import urllib.request
@@ -34,7 +41,8 @@ jobs:
               sys.exit("ERROR: Store only the raw API key without a Bearer prefix.")
 
           base = "https://developer.amd.com.cn/radeon/api/v1"
-          model = "DeepSeek-V4.1-Flash"
+          primary = "DeepSeek-V4.1-Flash"
+          compare = os.getenv("COMPARE", "false").lower() == "true"
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args):
@@ -56,21 +64,71 @@ jobs:
 
           try:
               models = request("/models")["data"]
-              if not any(item.get("id") == model or model in (item.get("aliases") or []) for item in models):
-                  sys.exit("ERROR: AMD model unavailable for this key.")
-              print("AMD: DeepSeek-V4.1-Flash available.")
-              result = request("/chat/completions", {
-                  "model": model,
-                  "messages": [
-                      {"role": "system", "content": "Return only a single JSON object."},
-                      {"role": "user", "content": 'Reply with {"status":"ok"}.'}
-                  ],
-                  "temperature": 0.2, "max_tokens": 128, "stream": False
-              })
-              answer = json.loads(result["choices"][0]["message"]["content"])
-              if answer != {"status": "ok"}:
-                  raise ValueError
-          except (AttributeError, KeyError, IndexError, ValueError, TypeError):
-              sys.exit("ERROR: Unexpected AMD response format or JSON content.")
-          print("PASS: AMD authentication, model access and JSON generation verified.")
+              catalog = {item["id"]: item for item in models}
+              for item in models:
+                  for alias in item.get("aliases") or []:
+                      catalog.setdefault(alias, item)
+          except (KeyError, TypeError, AttributeError):
+              sys.exit("ERROR: Unexpected AMD catalog.")
+          if primary not in catalog:
+              sys.exit("ERROR: AMD model unavailable for this key.")
+
+          if compare:
+              # Only public catalog fields. Never print account usage, secrets or response bodies.
+              for item in models:
+                  name = item["id"]
+                  rates = item.get("pricing") or {}
+                  if not re.fullmatch(r"[A-Za-z0-9./_-]{1,64}", name):
+                      continue
+                  try:
+                      src = float(rates["prompt"]) * 1e6
+                      dst = float(rates["completion"]) * 1e6
+                  except (KeyError, TypeError, ValueError):
+                      continue
+                  print(f"RATE {name} input={src:g} output={dst:g} pts/M free={item.get('free') is True} json={item.get('json_output') is True}")
+
+          fields = ("core_trends", "sentiment_controversy", "signals", "rss_insights", "outlook_strategy")
+          messages = [
+              {"role": "system", "content": "你是新闻助手。只分析给定的虚构消息，区分事实和推测，只返回一个合法 JSON 对象。"},
+              {"role": "user", "content": "热榜：某实验室机器人测试从10台扩大到20台。RSS：实验室说尚无量产计划。"
+               "用中文概括，保留两个数字，不虚构量产消息。下列字段均为非空字符串，每项限50字："
+               "core_trends、sentiment_controversy、signals、rss_insights、outlook_strategy。"
+               "另加 standalone_summaries 字段，值为空对象。"}
+          ]
+
+          def check(name):
+              payload = {"model": name, "messages": messages, "temperature": 0.2,
+                         "max_tokens": 2200, "stream": False}
+              if name == "Qwen4-35B-A3B":
+                  payload["reasoning_effort"] = "none"
+              result = request("/chat/completions", payload)
+              choice = result["choices"][0]
+              answer = json.loads(choice["message"]["content"])
+              if choice.get("finish_reason") == "length" or not all(
+                  isinstance(answer.get(f), str) and answer[f].strip() for f in fields
+              ) or answer.get("standalone_summaries") != {}:
+                  raise ValueError("News schema")
+              if not all(n in answer["core_trends"] for n in ("10", "20")):
+                  raise ValueError("Missing facts")
+              usage = result.get("usage") or {}
+              inp = int(usage.get("prompt_tokens") or 0)
+              out = int(usage.get("completion_tokens") or 0)
+              print(f"PASS: {name} news JSON input={inp} output={out}")
+
+          targets = [primary]
+          if compare:
+              targets += [m for m in ("Qwen4-35B-A3B", "DeepSeek-V4.1-Flash", "GLM-5.3-Flash")
+                          if m in catalog and m != primary]
+          failed = []
+          for name in targets:
+              try:
+                  check(name)
+              except SystemExit as error:
+                  print(f"FAIL: {name} {error}")
+                  failed.append(name)
+              except (AttributeError, KeyError, IndexError, ValueError, TypeError):
+                  print(f"FAIL: {name} unexpected news JSON or missing facts")
+                  failed.append(name)
+          if primary in failed:
+              sys.exit("ERROR: Configured model failed.")
           PY
