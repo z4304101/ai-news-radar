@@ -367,6 +367,18 @@ class AIAnalyzer:
             rss_analyzed=rss_count,
         )
 
+    def _chat_json(self, messages: List[Dict[str, str]]) -> str:
+        """仅在已验证的 AMD 新闻模型上请求结构化输出。"""
+        if (
+            (self.client.api_base or "").rstrip("/") == "https://developer.amd.com.cn/radeon/api/v1"
+            and self.client.model == "openai/Gemma-4-31B-IT"
+        ):
+            return self.client.chat(
+                messages,
+                response_format={"type": "json_object"},
+            )
+        return self.client.chat(messages)
+
     def _call_ai(self, user_prompt: str) -> str:
         """调用 AI API（使用 LiteLLM）"""
         messages = []
@@ -374,7 +386,7 @@ class AIAnalyzer:
             messages.append({"role": "system", "content": self.system_prompt})
         messages.append({"role": "user", "content": user_prompt})
 
-        return self.client.chat(messages)
+        return self._chat_json(messages)
 
     def _retry_fix_json(self, original_response: str, error_msg: str) -> Optional[AIAnalysisResult]:
         """
@@ -413,7 +425,7 @@ class AIAnalyzer:
         ]
 
         try:
-            response = self.client.chat(messages)
+            response = self._chat_json(messages)
             return self._parse_response(response)
         except Exception as e:
             print(f"[AI] 重试修复 JSON 异常: {type(e).__name__}: {e}")

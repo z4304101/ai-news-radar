@@ -112,7 +112,7 @@ jobs:
               "current_time": "2026-12-30 02:00", "language": "中文",
               "news_count": "2", "rss_count": "1", "platforms": "模拟热榜, 模拟公告",
               "keywords": "机器人, 测试",
-              "news_content": "1. [模拟热榜] 实验室把机器人测试规模从10台扩大至20台。\\n"
+              "news_content": "1. [模拟热榜] 实验室把机器人测试规模从10台扩大至20台。\n"
                               "2. [模拟公告] 扩大测试仅为收集室内导航数据，未发布量产时间。",
               "rss_content": "[模拟实验室 RSS] 新一轮测试将记录避障成功率，尚未公布结果。",
               "standalone_content": "无"
