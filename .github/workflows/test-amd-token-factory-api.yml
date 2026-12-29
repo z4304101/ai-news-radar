@@ -1,6 +1,6 @@
 name: Test AMD Token Factory API
 
-# Only use the AMD secret and synthetic input. No checkout, news retrieval or notifications.
+# Use the repository's prompt and synthetic input. No news retrieval or notifications.
 on:
   workflow_dispatch:
     inputs:
@@ -13,7 +13,8 @@ on:
     paths:
       - '.github/workflows/test-amd-token-factory-api.yml'
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   smoke-test:
@@ -21,6 +22,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 7
     steps:
+      - name: Read the news prompt
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: config/ai_analysis_prompt.txt
+
       - name: Verify AMD model access and JSON response
         env:
           COMPARE: ${{ inputs.compare || contains(github.event.head_commit.message, '[amd-compare]') }}
@@ -29,6 +37,7 @@ jobs:
           python - <<'PY'
           import json
           import os
+          from pathlib import Path
           import re
           import sys
           import time
@@ -42,7 +51,7 @@ jobs:
               sys.exit("ERROR: Store only the raw API key without a Bearer prefix.")
 
           base = "https://developer.amd.com.cn/radeon/api/v1"
-          primary = "DeepSeek-V4.1-Flash"
+          primary = "Gemma-4-31B-IT"
           compare = os.getenv("COMPARE", "false").lower() == "true"
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -94,13 +103,24 @@ jobs:
                   print(f"RATE {name} input={src:g} output={dst:g} pts/M free={item.get('free') is True} json={item.get('json_output') is True}")
 
           fields = ("core_trends", "sentiment_controversy", "signals", "rss_insights", "outlook_strategy")
-          messages = [
-              {"role": "system", "content": "你是新闻助手。只分析给定的虚构消息，区分事实和推测，只返回一个合法 JSON 对象。"},
-              {"role": "user", "content": "热榜：某实验室机器人测试从10台扩大到20台。RSS：实验室说尚无量产计划。"
-               "用中文概括，保留两个数字，不虚构量产消息。下列字段均为非空字符串，每项限50字："
-               "core_trends、sentiment_controversy、signals、rss_insights、outlook_strategy。"
-               "另加 standalone_summaries 字段，值为空对象。"}
-          ]
+          text = Path("config/ai_analysis_prompt.txt").read_text(encoding="utf-8-sig")
+          system, section, user = text.partition("[user]")
+          if not section or not system.strip().startswith("[system]"):
+              sys.exit("ERROR: Unexpected prompt template.")
+          inputs = {
+              "report_mode": "incremental", "report_type": "增量分析",
+              "current_time": "2026-12-30 02:00", "language": "中文",
+              "news_count": "2", "rss_count": "1", "platforms": "模拟热榜, 模拟公告",
+              "keywords": "机器人, 测试",
+              "news_content": "1. [模拟热榜] 实验室把机器人测试规模从10台扩大至20台。\\n"
+                              "2. [模拟公告] 扩大测试仅为收集室内导航数据，未发布量产时间。",
+              "rss_content": "[模拟实验室 RSS] 新一轮测试将记录避障成功率，尚未公布结果。",
+              "standalone_content": "无"
+          }
+          for field, value in inputs.items():
+              user = user.replace("{" + field + "}", value)
+          messages = [{"role": "system", "content": system.strip().removeprefix("[system]").strip()},
+                      {"role": "user", "content": user.strip()}]
 
           def check(name):
               payload = {"model": name, "messages": messages, "temperature": 0.2,
@@ -108,8 +128,6 @@ jobs:
                          "max_tokens": 2200, "stream": False}
               if name in ("Qwen4-35B-A3B", "Qwen3.8-27B"):
                   payload["reasoning_effort"] = "none"
-              if name in ("GLM-5.3-Flash", "Muse-Glimmer-1.5-30B"):
-                  payload["reasoning_effort"] = "low"
               result = request("/chat/completions", payload)
               choice = result["choices"][0]
               if choice.get("finish_reason") == "length":
@@ -128,9 +146,8 @@ jobs:
 
           targets = [primary]
           if compare:
-              targets += [m for m in ("DeepSeek-V4.1-Flash", "Qwen4-35B-A3B", "Qwen3.8-27B",
-                                     "Gemma-4-31B-IT", "MiniCPM-V-4.7-35B-A3B", "MiniCPM5-2B",
-                                     "MiniCPM-V-4.7-1B", "Muse-Glimmer-1.5-30B", "GLM-5.3-Flash")
+              targets += [m for m in ("Gemma-4-31B-IT", "Qwen4-35B-A3B",
+                                     "Qwen3.8-27B", "MiniCPM-V-4.7-35B-A3B")
                           if m in catalog and m != primary]
           failed = []
           for name in targets:
